@@ -88,6 +88,15 @@ link_file "$DOTFILES/AGENTS.md" "$HOME/.codex/AGENTS.md"
 link_file "$DOTFILES/AGENTS.md" "$HOME/.gemini/config/AGENTS.md"
 link_file "$DOTFILES/AGENTS.md" "$HOME/.gemini/config/GEMINI.md"
 
+echo ""
+echo "==> Cross-agent skills (Claude / Codex / Gemini)"
+mkdir -p "$HOME/.claude/skills" "$HOME/.codex/skills" "$HOME/.gemini/config/skills"
+for skill in standing-tasks; do
+    link_file "$DOTFILES/claude/skills/$skill" "$HOME/.claude/skills/$skill"
+    link_file "$DOTFILES/claude/skills/$skill" "$HOME/.codex/skills/$skill"
+    link_file "$DOTFILES/claude/skills/$skill" "$HOME/.gemini/config/skills/$skill"
+done
+
 if [[ "$SHELL_RC" == true ]]; then
     echo ""
     echo "==> zshrc"
