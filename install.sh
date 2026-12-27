@@ -63,6 +63,12 @@ echo "==> WezTerm config"
 link_file "$DOTFILES/wezterm/wezterm.lua" "$HOME/.wezterm.lua"
 
 echo ""
+echo "==> Scripts (show / claude-view: WezTerm media viewer)"
+mkdir -p "$HOME/.local/bin"
+link_file "$DOTFILES/scripts/show" "$HOME/.local/bin/show"
+link_file "$DOTFILES/scripts/claude-view" "$HOME/.local/bin/claude-view"
+
+echo ""
 echo "==> Starship prompt"
 mkdir -p "$HOME/.config"
 link_file "$DOTFILES/shell/starship.toml" "$HOME/.config/starship.toml"

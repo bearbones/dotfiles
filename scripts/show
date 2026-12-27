@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# show -- display an image or video in the Claude Code viewer pane.
+#
+#   show FILE [CAPTION...]     render beside the calling pane, in the same tab
+#   show --grid FILE...        tile several images as a contact sheet
+#   show --gui FILE            open in an external GUI app instead
+#   show --close               close this tab's viewer pane
+#   show --status              report this tab's viewer pane state
+#
+# Safe to call from a Claude Code Bash tool call: it only writes a small job
+# file and returns immediately. The viewer pane does the actual rendering.
+
+set -uo pipefail
+
+# Each viewer pane owns $VIEWERS/<its pane id>/{pid,queue/}. Pane ids are only
+# unique within one WezTerm process, hence the socket name in the path.
+STATE="${CLAUDE_VIEW_STATE:-$HOME/.cache/claude-view}"
+SOCKET="$(basename "$(readlink -f "${WEZTERM_UNIX_SOCKET:-default}")")"
+VIEWERS="$STATE/viewers/$SOCKET"
+SPLIT_PERCENT="${CLAUDE_VIEW_PERCENT:-38}"
+mkdir -p "$VIEWERS"
+
+die() { printf 'show: %s\n' "$1" >&2; exit 1; }
+
+command -v wezterm >/dev/null 2>&1 \
+  || die "wezterm not found; the viewer needs the WezTerm CLI"
+
+# Pane ids sharing a tab with the pane this command was issued from. Looked up
+# on every call, so it stays right when panes are moved between tabs.
+tab_panes() {
+  [[ -n ${WEZTERM_PANE:-} ]] || return 1
+  wezterm cli list 2>/dev/null | awk -v me="$WEZTERM_PANE" '
+    NR>1 { tab[$3]=$2 }
+    END  { if (!(me in tab)) exit 1
+           for (p in tab) if (tab[p] == tab[me]) print p }'
+}
+
+# Is a viewer process really running in this pane? Checking the command line
+# guards against a leftover pid file whose pid has since been reused.
+viewer_running() {
+  local pid
+  [[ -f $VIEWERS/$1/pid ]] || return 1
+  pid=$(<"$VIEWERS/$1/pid")
+  [[ -n $pid ]] && tr '\0' ' ' 2>/dev/null < "/proc/$pid/cmdline" | grep -q claude-view
+}
+
+# The viewer pane in the calling tab, if there is one.
+viewer_pane() {
+  local id
+  for id in $(tab_panes); do
+    if viewer_running "$id"; then printf '%s' "$id"; return 0; fi
+  done
+  return 1
+}
+
+ensure_viewer() {
+  tab_panes >/dev/null \
+    || die "cannot tell which WezTerm tab this came from (WEZTERM_PANE='${WEZTERM_PANE:-}'); try: show --gui FILE"
+
+  # Serialize, so simultaneous calls from one tab do not each open a viewer.
+  local lock id
+  exec {lock}>"$VIEWERS/.lock"
+  flock "$lock"
+  if id=$(viewer_pane); then printf '%s' "$id"; return 0; fi
+
+  # Absolute path: wezterm-gui spawns the pane with its own environment, which
+  # need not have ~/.local/bin on PATH, nor our CLAUDE_VIEW_STATE.
+  local viewer="$(dirname "$(readlink -f "$0")")/claude-view"
+  [[ -x $viewer ]] || die "viewer binary not executable: $viewer"
+
+  id=$(wezterm cli split-pane --right --percent "$SPLIT_PERCENT" \
+         --pane-id "$WEZTERM_PANE" \
+         -- env CLAUDE_VIEW_STATE="$STATE" "$viewer" 2>/dev/null | tr -d '[:space:]')
+  [[ -n $id ]] || die "could not create viewer pane beside pane $WEZTERM_PANE"
+
+  # A new split takes keyboard focus; hand it back. Moving by direction stays
+  # inside this tab, whereas activate-pane would also switch the window to it.
+  wezterm cli activate-pane-direction --pane-id "$id" Left >/dev/null 2>&1
+
+  # The viewer writes its pid once its queue is ready for jobs.
+  local i
+  for (( i = 0; i < 50; i++ )); do
+    if viewer_running "$id"; then printf '%s' "$id"; return 0; fi
+    sleep 0.1
+  done
+  die "viewer pane $id did not start"
+}
+
+# enqueue CAPTION PATH...
+enqueue() {
+  local caption=$1; shift
+  (( $# )) || die "nothing to show"
+
+  local -a abs=() f
+  for f in "$@"; do
+    [[ -e $f ]] || die "no such file: $f"
+    abs+=( "$(readlink -f "$f")" )
+  done
+
+  local pane; pane=$(ensure_viewer) || exit 1
+  local stamp; stamp=$(date +%s%N)
+  # Write then rename, so the viewer never reads a half-written job.
+  local queue="$VIEWERS/$pane/queue"
+  { printf '%s\n' "$caption"; printf '%s\n' "${abs[@]}"; } > "$queue/$stamp.tmp"
+  mv "$queue/$stamp.tmp" "$queue/$stamp.job"
+
+  if (( ${#abs[@]} == 1 )); then
+    printf 'viewer pane %s <- %s%s\n' "$pane" "$(basename "${abs[0]}")" \
+           "${caption:+ ($caption)}"
+  else
+    printf 'viewer pane %s <- %d images%s\n' "$pane" "${#abs[@]}" \
+           "${caption:+ ($caption)}"
+  fi
+}
+
+case "${1:-}" in
+  --close)
+    if id=$(viewer_pane); then
+      wezterm cli kill-pane --pane-id "$id" >/dev/null 2>&1
+      rm -rf "${VIEWERS:?}/$id"
+      echo "viewer pane $id closed"
+    else
+      echo "no viewer pane open in this tab"
+    fi
+    ;;
+  --status)
+    if id=$(viewer_pane); then
+      echo "viewer pane $id is open in this tab; queue=$VIEWERS/$id/queue"
+    else
+      echo "no viewer pane open in this tab (one will be created on next show)"
+    fi
+    ;;
+  --gui)
+    shift
+    (( $# >= 1 )) || die "usage: show --gui FILE"
+    [[ -e $1 ]] || die "no such file: $1"
+    f=$(readlink -f "$1")
+    if [[ ${f,,} =~ \.(mp4|webm|mkv|mov|avi|m4v)$ ]] && command -v mpv >/dev/null 2>&1; then
+      setsid mpv --really-quiet "$f" >/dev/null 2>&1 &
+      echo "mpv window <- $(basename "$f")"
+    else
+      setsid xdg-open "$f" >/dev/null 2>&1 &
+      echo "external viewer <- $(basename "$f")"
+    fi
+    ;;
+  --grid)
+    shift
+    (( $# >= 1 )) || die "usage: show --grid FILE..."
+    enqueue "contact sheet" "$@"
+    ;;
+  ''|-h|--help)
+    sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+    ;;
+  *)
+    f=$1; shift
+    enqueue "$*" "$f"
+    ;;
+esac

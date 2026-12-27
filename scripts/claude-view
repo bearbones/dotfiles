@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# claude-view -- persistent media viewer for Claude Code agents.
+#
+# Runs inside a dedicated WezTerm pane and watches a spool directory for job
+# files. Agents never talk to this process directly; they drop a job with the
+# `show` command and this loop renders it.
+#
+# Why a spool dir instead of writing escape sequences from the agent's shell:
+# Claude Code runs Bash tool calls with stdout redirected to a capture file and
+# with no controlling tty, so graphics escapes emitted there are swallowed as
+# text. This pane has a real tty, so it can render.
+#
+# Job file format (written by `show`):
+#   line 1   caption (may be empty)
+#   line 2+  one absolute media path per line; more than one tiles as a grid
+
+set -uo pipefail
+
+# nullglob so an empty queue yields an empty array rather than a literal glob.
+shopt -s nullglob
+
+STATE="${CLAUDE_VIEW_STATE:-$HOME/.cache/claude-view}"
+# One queue per viewer pane, so viewers in other tabs cannot take our jobs.
+# `show` derives the same path; keep the two in step.
+[[ -n ${WEZTERM_PANE:-} ]] || { echo "claude-view: must run in a WezTerm pane" >&2; exit 1; }
+SOCKET="$(basename "$(readlink -f "${WEZTERM_UNIX_SOCKET:-default}")")"
+SELF="$STATE/viewers/$SOCKET/$WEZTERM_PANE"
+QUEUE="$SELF/queue"
+mkdir -p "$QUEUE"
+
+# Rendering backend for video/animation. iterm2 is WezTerm's native inline
+# image protocol; override with CLAUDE_VIEW_PROTO=k|s|q|h if it misbehaves.
+PROTO="${CLAUDE_VIEW_PROTO:-i}"
+
+IMAGE_EXT='png|jpg|jpeg|webp|bmp|tif|tiff|ppm|pgm'
+VIDEO_EXT='mp4|webm|mkv|mov|avi|gif|apng|m4v'
+
+dim='\033[2m'; bold='\033[1m'; cyan='\033[36m'; red='\033[31m'; rst='\033[0m'
+
+banner() {
+  printf '\033[2J\033[H'
+  printf "${dim}claude-view  %s${rst}\n" "$QUEUE"
+}
+
+# Human-readable media info; best effort, never fatal.
+probe() {
+  local f=$1
+  local size; size=$(du -h "$f" 2>/dev/null | cut -f1)
+  command -v ffprobe >/dev/null 2>&1 || { printf '%s' "$size"; return; }
+
+  local wh dur out
+  wh=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height \
+         -of csv=p=0:s=x "$f" 2>/dev/null)
+  dur=$(ffprobe -v error -show_entries format=duration \
+          -of default=nw=1:nk=1 "$f" 2>/dev/null)
+  out=${wh:-?}
+  # Stills report a nominal duration; only surface one that means something.
+  if [[ -n $dur && $dur != N/A ]] && awk -v d="$dur" 'BEGIN{exit !(d>0.05)}'; then
+    out="$out · $(LC_ALL=C printf '%.1fs' "$dur")"
+  fi
+  printf '%s · %s' "$out" "$size"
+}
+
+render() {
+  local caption=$1; shift
+  local -a paths=("$@")
+
+  local cols rows box_rows
+  cols=$(tput cols); rows=$(tput lines)
+  box_rows=$(( rows - 3 ))
+  (( box_rows < 4 )) && box_rows=4
+
+  banner
+
+  local missing=0 p
+  for p in "${paths[@]}"; do
+    [[ -e $p ]] || { printf "${red}missing:${rst} %s\n" "$p"; missing=1; }
+  done
+  (( missing )) && return
+
+  local footer
+  if (( ${#paths[@]} > 1 )); then
+    # Contact sheet. timg tiles directly to the terminal -- there is no
+    # intermediate image file (timg's -o writes escape codes, not a PNG).
+    local grid
+    grid=$(awk -v n=${#paths[@]} 'BEGIN{c=int(sqrt(n)); if(c*c<n)c++; print (c<1?1:c)}')
+    timg --grid="$grid" --loops=1 -p"$PROTO" -g "${cols}x${box_rows}" "${paths[@]}" 2>&1
+    footer="${#paths[@]} images"
+  else
+    local path=${paths[0]} lower=${paths[0],,}
+    # Regex rather than extglob: this parses without `shopt -s extglob`, so the
+    # script stays checkable with `bash -n`.
+    if [[ $lower =~ \.($IMAGE_EXT)$ ]]; then
+      wezterm imgcat --width 100% --height "${box_rows}" "$path" 2>&1
+    elif [[ $lower =~ \.($VIDEO_EXT)$ ]]; then
+      timg -V --loops=1 -p"$PROTO" -g "${cols}x${box_rows}" "$path" 2>&1
+    else
+      # Unknown extension: let timg sniff it.
+      timg --loops=1 -p"$PROTO" -g "${cols}x${box_rows}" "$path" 2>&1 \
+        || printf "${red}unrecognized media:${rst} %s\n" "$path"
+    fi
+    footer="$(basename "$path")  $(probe "$path")"
+  fi
+
+  printf "${bold}${cyan}%s${rst}\n" "${caption:-$(basename "${paths[0]}")}"
+  printf "${dim}%s${rst}\n" "$footer"
+}
+
+trap 'rm -rf "${SELF:?}"' EXIT
+trap 'printf "\n${dim}claude-view stopped${rst}\n"; exit 0' INT TERM
+trap 'exit 0' HUP
+
+# Discard anything queued before this viewer started.
+rm -f "$QUEUE"/*.job 2>/dev/null
+
+banner
+printf "${dim}waiting for renders...${rst}\n"
+
+# Tells `show` that this viewer is ready.
+echo $$ > "$SELF/pid"
+
+while true; do
+  queued=( "$QUEUE"/*.job )
+  if (( ${#queued[@]} )); then
+    # Job files are named with a nanosecond stamp, so glob order is arrival
+    # order.
+    job=${queued[0]}
+    mapfile -t lines < "$job"
+    rm -f "$job"
+    caption=${lines[0]:-}
+    paths=( "${lines[@]:1}" )
+    (( ${#paths[@]} )) && render "$caption" "${paths[@]}"
+  else
+    sleep 0.2
+  fi
+done
